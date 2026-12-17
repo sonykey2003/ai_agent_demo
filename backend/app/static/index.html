@@ -644,7 +644,7 @@
             else if (evt.type === "meta") addNotice("📚 grounding on domain: " + evt.domain + " · " + evt.collection);
             else if (evt.type === "attachments") attachmentNotice(evt);
             else if (evt.type === "tool") addNotice("🔧 tool · " + evt.name, "tool");
-            else if (evt.type === "guardrail") { addNotice("🛡️ blocked (" + evt.stage + ") · Galileo Agent Control: " + evt.reason, "guard"); }
+            else if (evt.type === "guardrail") { addNotice("🛡️ blocked (" + evt.stage + ") · " + evt.reason, "guard"); }
             else if (evt.type === "redacted") { bubble.textContent = evt.text; const verb = evt.action === "steer" ? (evt.revised ? "revised (steer)" : "withheld (steer, no revision)") : evt.action === "deny" ? "withheld (deny)" : evt.action; const lbl = evt.control ? "🛡️ output " + verb + " by Galileo Agent Control · " + evt.control : "🛡️ output withheld by Galileo Agent Control"; addNotice(lbl, "guard"); }
             else if (evt.type === "error") addNotice("⚠️ " + evt.message, "error");
             messagesEl.scrollTop = messagesEl.scrollHeight;

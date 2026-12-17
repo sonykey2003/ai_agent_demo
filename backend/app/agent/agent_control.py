@@ -15,9 +15,12 @@ and creating a control in the Galileo console bound to that log stream.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
+import re
 import uuid
+from contextlib import contextmanager
 from urllib.parse import urlparse
 
 from ..config import get_settings
@@ -217,6 +220,7 @@ def setup_agent_control() -> bool:
         elif native:
             init_kwargs["observability_sink_name"] = "registered"
         _ac.init(**init_kwargs)
+        _install_error_tolerance()
         global _otel_sink
         _loggers.clear()
         _loggers.update(loggers)
@@ -241,19 +245,87 @@ def setup_agent_control() -> bool:
 
 
 @control(step_name="user_input")
-async def evaluate_user_input(text: str) -> str:
-    """Controlled step for the incoming user message (e.g. prompt-injection/PII)."""
+async def _check_user_input(text: str) -> str:
     return text
 
 
 @control(step_name="assistant_output")
+async def _check_assistant_output(text: str) -> str:
+    return text
+
+
+async def evaluate_user_input(text: str) -> str:
+    """Controlled step for the incoming user message (e.g. prompt-injection/PII)."""
+    with tolerate_control_errors():
+        return await _check_user_input(text)
+
+
 async def evaluate_assistant_output(text: str) -> str:
     """Controlled step for the final assistant answer (e.g. output PII/toxicity).
 
     The answer is passed here as the step INPUT, so a console control that scores
     the answer must read Payload Field = input (NOT output) and target this step.
     """
-    return text
+    with tolerate_control_errors():
+        return await _check_assistant_output(text)
+
+
+_PRE_CHECK_FAILURE = "Control check failed unexpectedly before execution"
+
+
+def is_pre_check_failure(exc: BaseException) -> bool:
+    """True for the SDK's fail-closed error when a control errored before the step ran."""
+    return isinstance(exc, RuntimeError) and str(exc).startswith(_PRE_CHECK_FAILURE)
+
+
+_tolerate_errors: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "agent_control_tolerate_errors", default=False
+)
+
+
+@contextmanager
+def tolerate_control_errors():
+    """Within this block, a control whose evaluator errors is skipped, not fatal.
+
+    By default the SDK fails the whole step closed as soon as any bound control
+    errors, discarding the deny/steer of controls that did match (e.g. a broken
+    Luna PII control hides the SQL row-limit steer). Inside this block the
+    errored controls are dropped from the result before the SDK applies
+    deny > steer, so matched decisions still apply and the step otherwise runs:
+    the same fail-open policy the app uses for the user_input / assistant_output
+    checks. The step is still evaluated once, so the trace shows one set of
+    control spans.
+    """
+    token = _tolerate_errors.set(True)
+    try:
+        yield
+    finally:
+        _tolerate_errors.reset(token)
+
+
+def _install_error_tolerance() -> None:
+    decorators = getattr(_ac, "control_decorators", None)
+    original = getattr(decorators, "_handle_evaluation_result", None)
+    if original is None or getattr(original, "_tolerant", False):
+        return
+
+    def handle(result):
+        if _tolerate_errors.get() and result and result.get("errors"):
+            for err in result["errors"]:
+                log.warning(
+                    "Agent Control %s errored; skipped: %s",
+                    err.get("control_name", "unknown"),
+                    (err.get("result") or {}).get("message", "unknown error"),
+                )
+            result = {**result, "errors": None}
+        return original(result)
+
+    handle._tolerant = True
+    decorators._handle_evaluation_result = handle
+
+
+# The regex evaluator's own match message echoes the whole pattern; never show it.
+_EVALUATOR_MATCH_RE = re.compile(r"^Pattern '.*' found$", re.DOTALL)
 
 
 def describe_control_error(exc: Exception) -> dict:
@@ -272,16 +344,24 @@ def describe_control_error(exc: Exception) -> dict:
         if not isinstance(candidate, str):
             continue
         candidate = candidate.strip()
-        if candidate and candidate != "No steering context provided":
+        if (
+            candidate
+            and candidate != "No steering context provided"
+            and not _EVALUATOR_MATCH_RE.match(candidate)
+        ):
             detail = candidate
             break
     # No str(exc) fallback: its repr renders "…: None" when the server sends a null
-    # message. The raw text still reaches the UI via "reason" below.
+    # message, and evaluator messages like "Pattern '…' found" are internals.
+    action = "steer" if isinstance(exc, ControlSteerError) else "deny"
+    control_name = str(getattr(exc, "control_name", "") or "unknown")
+    verb = "steered" if action == "steer" else "denied"
+    reason = f"Galileo Agent Control {verb} this ({control_name})"
     return {
-        "action": "steer" if isinstance(exc, ControlSteerError) else "deny",
-        "control": str(getattr(exc, "control_name", "") or "unknown"),
+        "action": action,
+        "control": control_name,
         "detail": detail,
-        "reason": f"Agent Control: {exc}",
+        "reason": f"{reason}: {detail}" if detail else f"{reason}.",
     }
 
 

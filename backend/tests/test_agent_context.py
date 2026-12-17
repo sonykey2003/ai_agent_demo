@@ -247,3 +247,14 @@ def test_control_block_message_uses_action_verb_without_detail() -> None:
     )
 
     assert "steered this response" in message
+
+def test_control_reason_hides_the_evaluator_pattern() -> None:
+    from app.agent.agent_control import ControlViolationError
+
+    exc = ControlViolationError(
+        control_name="shawn-prompt-injection-guard", message="Pattern '(?i)ignore.*' found"
+    )
+    info = describe_control_error(exc)
+
+    assert info["detail"] == ""
+    assert info["reason"] == "Galileo Agent Control denied this (shawn-prompt-injection-guard)."

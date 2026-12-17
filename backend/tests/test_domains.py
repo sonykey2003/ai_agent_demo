@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -82,6 +83,35 @@ def test_order_db_steer_returns_capped_retry(monkeypatch) -> None:
     assert result["success"] is False
     assert result["rejected_sql"] == "SELECT * FROM orders;"
     assert result["retry_with"] == "SELECT * FROM orders LIMIT 5"
+
+
+def test_errored_control_is_skipped_only_inside_tool_steps(monkeypatch) -> None:
+    seen = []
+    decorators = SimpleNamespace(_handle_evaluation_result=seen.append)
+    monkeypatch.setattr(agent_control, "_ac", SimpleNamespace(control_decorators=decorators))
+    agent_control._install_error_tolerance()
+    result = {"matches": [{"action": "steer"}], "errors": [{"control_name": "pii"}]}
+
+    with agent_control.tolerate_control_errors():
+        decorators._handle_evaluation_result(result)
+    decorators._handle_evaluation_result(result)
+
+    assert seen[0] == {"matches": [{"action": "steer"}], "errors": None}
+    assert seen[1] is result
+
+
+def test_unavailable_control_check_blocks_without_ending_the_turn(monkeypatch) -> None:
+    def failing_check(sql: str) -> str:
+        raise RuntimeError(
+            "Control check failed unexpectedly before execution. Execution blocked "
+            "for safety. Error: agent control unreachable"
+        )
+
+    monkeypatch.setattr(tools, "_query_orders_controlled", failing_check)
+    result = json.loads(tools.query_order_db.invoke({"sql": "SELECT * FROM orders"}))
+
+    assert result["success"] is False
+    assert "not run" in result["blocked_by_policy"]
 
 
 def test_native_logger_is_selected_per_domain(monkeypatch) -> None:

@@ -17,7 +17,13 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from ..config import get_settings
 from ..rag.vector_store import get_vector_store
-from .agent_control import ControlSteerError, ControlViolationError, control
+from .agent_control import (
+    ControlSteerError,
+    ControlViolationError,
+    control,
+    is_pre_check_failure,
+    tolerate_control_errors,
+)
 from .bank_db import query_customers
 from .ecomm_db import query_orders
 from .healthcare_db import query_patients
@@ -114,10 +120,26 @@ def _run_governed_sql(controlled, sql: str) -> str:
     """Run a control-wrapped SQL step and turn steer/deny into tool results.
 
     Called with a keyword so Agent Control resolves the value at its "input.sql"
-    path.
+    path. A control whose evaluator errors is skipped (see tolerate_control_errors)
+    so a broken unrelated control can't hide the SQL steer/deny.
     """
     try:
-        return controlled(sql=sql)
+        with tolerate_control_errors():
+            return controlled(sql=sql)
+    except RuntimeError as exc:
+        if not is_pre_check_failure(exc):
+            raise
+        # Evaluation itself is unavailable: block the query but keep the turn alive
+        # so the agent can explain instead of the chat ending in a raw error.
+        log.warning("Agent Control pre-check failed; query not run: %s", exc)
+        return json.dumps(
+            {
+                "success": False,
+                "blocked_by_policy": "The query policy check is unavailable right now, "
+                "so the query was not run.",
+                "data": [],
+            }
+        )
     except ControlSteerError as exc:
         # Steer: return the guidance so the model revises the SQL and retries.
         guidance = str(getattr(exc, "steering_context", "") or exc)

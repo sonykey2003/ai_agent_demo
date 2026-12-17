@@ -1,0 +1,1678 @@
+{
+  "schema_version": 2,
+  "kind": "otel-audit",
+  "meta": {
+    "audit_id": "agent-chat-demo-20261120",
+    "service_name": "agent-chat-demo",
+    "commit": "0905a18",
+    "language": "python",
+    "framework": "fastapi + langgraph",
+    "date": "2026-11-20",
+    "status": "Partial",
+    "genai_ownership_detected": true
+  },
+  "summary": [
+    "16 findings: traces and logs already export over OTLP/HTTP to the Collector, but no metrics are exported at all.",
+    "Tracing is strong for the chat turn: an app-owned 'invoke_agent Agent Chat' root, guardrail spans, retrieval spans, and OpenLLMetry model/tool spans, with Galileo routing per domain.",
+    "Highest-priority work: add a MeterProvider and Collector metrics pipelines, cover the seven routes without spans, and attribute failed chat turns.",
+    "GenAI gaps: duplicate invoke_agent node, model spans missing streamed output and relying on a private patch, retrieval not semconv-classified, and unbounded content capture.",
+    "One decision gates graph span relabelling (OTEL-006); Galileo log-stream binding differs between OTel, native and otel-sink modes (AO-001)."
+  ],
+  "flow": "audit -> select -> instrument -> verify -> configure/dashboard -> publish",
+  "evidence": [
+    {
+      "check": "Manifest",
+      "finding": "Python service: FastAPI, LangGraph/LangChain (langchain-openai ChatOpenAI for OpenAI/OpenRouter/Ollama), langchain-postgres PGVector + langchain-ollama embeddings, psycopg, sqlite3, httpx; OTel SDK + OTLP/HTTP exporter, OpenLLMetry opentelemetry-instrumentation-langchain, galileo + agent-control-sdk.",
+      "source": "backend/requirements.txt"
+    },
+    {
+      "check": "Entry point",
+      "finding": "uvicorn app.main:app; FastAPI lifespan calls setup_telemetry() then setup_agent_control(), ingests RAG, and calls shutdown_telemetry() on exit.",
+      "source": "backend/app/main.py:109-119, backend/Dockerfile"
+    },
+    {
+      "check": "Route source",
+      "finding": "GET /healthz, GET /providers, GET /attachments/limits, POST /attachments, DELETE /attachments/{attachment_id}, GET /domains, POST /chat (SSE), GET /, static mount /.",
+      "source": "backend/app/main.py:356,361,396,410,465,472,997,1007,1013"
+    },
+    {
+      "check": "Runtime/startup",
+      "finding": "Python 3.12 container image; docker compose runs backend + pgvector Postgres + otel-collector-contrib (OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318); k8s Deployment sets the same endpoint; local .venv is Python 3.14.5 with opentelemetry-sdk 1.42.1, OpenLLMetry langchain 0.61.0, galileo 2.3.0, agent-control-sdk 8.5.0. Tests: pytest (backend/requirements-dev.txt).",
+      "source": "backend/Dockerfile, docker-compose.yaml:15, deploy/k8s/backend.yaml:45-48, backend/requirements-dev.txt"
+    },
+    {
+      "check": "GenAI ownership",
+      "finding": "Yes",
+      "source": "backend/app/agent/graph.py, backend/app/agent/tools.py, backend/app/providers.py, backend/app/agent/agent_control.py, backend/app/rag/vector_store.py, backend/app/main.py"
+    },
+    {
+      "check": "Python OTel topology scan",
+      "finding": "Bundled scanner: one TracerProvider and one LoggerProvider constructed and globally registered in setup_telemetry(); no MeterProvider anywhere; no opentelemetry-instrument bootstrap; tests build their own TracerProviders.",
+      "source": "backend/app/telemetry/otel.py:347-433"
+    },
+    {
+      "check": "Provider topology: traces",
+      "finding": "source-active: TracerProvider(ParentBased(ALWAYS_ON), UuidV4TraceIdGenerator) -> _DomainStampingSpanProcessor -> BatchSpanProcessor(MediaScrubbingSpanExporter(OTLPSpanExporter http/protobuf <OTEL_EXPORTER_OTLP_ENDPOINT>/v1/traces)).",
+      "source": "backend/app/telemetry/otel.py:365-377"
+    },
+    {
+      "check": "Provider topology: metrics",
+      "finding": "no provider. OpenLLMetry creates gen_ai.client.operation.duration and gen_ai.client.token.usage histograms via get_meter(meter_provider=None), so they bind to the global no-op MeterProvider and are dropped.",
+      "source": "backend/app/telemetry/otel.py:409, .venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/__init__.py:95-110"
+    },
+    {
+      "check": "Provider topology: logs",
+      "finding": "source-active: LoggerProvider -> BatchLogRecordProcessor(OTLPLogExporter <endpoint>/v1/logs); SDK LoggingHandler(INFO) on root logger with an opentelemetry.* filter; stdout basicConfig sink preserved. Installed SDK 1.42.1 marks this LoggingHandler deprecated in favour of opentelemetry-instrumentation-logging.",
+      "source": "backend/app/telemetry/otel.py:378-390, backend/app/main.py:66"
+    },
+    {
+      "check": "OTLP endpoint and protocol",
+      "finding": "Effective pair is http/protobuf + generic OTEL_EXPORTER_OTLP_ENDPOINT with /v1/traces and /v1/logs appended (compose/k8s: collector-owned http://otel-collector:4318; config default http://localhost:4318). Explicit endpoint= overrides OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / _LOGS_ENDPOINT and OTEL_EXPORTER_OTLP_PROTOCOL. No Studio discovery at startup.",
+      "source": "backend/app/telemetry/otel.py:370-383, backend/app/config.py:115, docker-compose.yaml:15"
+    },
+    {
+      "check": "Logs classification",
+      "finding": "local-otlp-default to a collector-owned receiver: compose collector pipeline logs/app (otlp -> splunk_hec/local). The k8s collector has no logs pipeline, so k8s OTLP log export has no receiving pipeline. No cloud log endpoint or token is added by the app.",
+      "source": "observability/collector/otel-collector.apm-dbmon.yaml:70-73, deploy/k8s/otel-collector.yaml:20-40"
+    },
+    {
+      "check": "Resource precedence",
+      "finding": "Resource.create({service.name: settings.otel_service_name, deployment.environment: settings.deployment_environment}) lets the settings default 'demo' overwrite an operator OTEL_RESOURCE_ATTRIBUTES deployment.environment; uses legacy deployment.environment (no deployment.environment.name) and no service.version.",
+      "source": "backend/app/telemetry/otel.py:359-364, backend/app/config.py:116-117"
+    },
+    {
+      "check": "Framework instrumentation timing",
+      "finding": "FastAPIInstrumentor intentionally not used (SSE detached the server span); FastAPI telemetry auto_configure disabled; manual SERVER spans exist only for POST /chat (inside the SSE generator) and POST /attachments. opentelemetry-instrumentation-fastapi is declared but unused.",
+      "source": "backend/app/telemetry/otel.py:394-399, backend/app/main.py:123-133, backend/requirements.txt:30"
+    },
+    {
+      "check": "Auto-instrumentation inventory",
+      "finding": "Present: OpenLLMetry LangChain/LangGraph (spans + histograms). Missing for detected deps: opentelemetry-instrumentation-httpx (openai/ollama clients, vision probe), opentelemetry-instrumentation-sqlalchemy or -psycopg (PGVector), opentelemetry-instrumentation-sqlite3 (bank tool). opentelemetry-instrumentation-openai-v2 is installed in .venv but not declared or wired.",
+      "source": "backend/requirements.txt, backend/app/providers.py:30-35, backend/app/rag/vector_store.py, backend/app/agent/bank_db.py"
+    },
+    {
+      "check": "GenAI operation roles",
+      "finding": "POST /chat turn -> agent invocation (model selects calculator/query_customer_db, ToolNode dispatches, results fed back to the assistant node until terminal answer) -> app creator 'invoke_agent Agent Chat' (covered, canonical turn root). LangGraph graph run 'Agent Graph' -> same agent's internal runner, but OpenLLMetry labels it a second invoke_agent node ('Agent Graph.workflow', gen_ai.agent.name=Agent Graph) -> repair candidate. retrieve_context graph node -> retrieval (app span lacks retrieval semantics). prompt-augmentation -> fixed pipeline formatting step, not a model-selected tool (mislabelled execute_tool). _revise_for_steer -> auxiliary chat call (OpenLLMetry). No separate workflow boundary exists.",
+      "source": "backend/app/main.py:816-907, backend/app/telemetry/otel.py:289-310, backend/app/agent/graph.py:221-310, backend/app/agent/tools.py:189-321, backend/app/main.py:313-327"
+    },
+    {
+      "check": "GenAI producer decision",
+      "finding": "Existing Galileo + native OTel application: preserve OpenLLMetry and app-owned OTel creators, the collector->Galileo OTLP route, and the native GalileoLogger/Agent Control path for native domains; fill only uncovered operations/fields. No Splunk AO SDK dependency or Studio route proposed.",
+      "source": "backend/app/telemetry/otel.py:401-426, backend/app/agent/agent_control.py:145-200, observability/collector/otel-collector.galileo.yaml"
+    },
+    {
+      "check": "Galileo resource API / routing compatibility",
+      "finding": "Collector OTLP exporters bind by name headers project=<GALILEO_PROJECT>, logstream=<static per-domain name>: supported by the configured Galileo OTLP endpoint (in use), but stream existence/auto-creation is unverified (no lookup on the OTel path). GalileoLogger(project, log_stream) resolves log_stream_id at startup only when Agent Control is enabled: supported (galileo 2.3.0). Agent Control otel sink uses projectid/logstreamid ID headers: supported by source. Fresh cloud log-stream receipt: unverified.",
+      "source": "observability/collector/otel-collector.galileo.yaml:23-65, backend/app/agent/agent_control.py:151-189"
+    },
+    {
+      "check": "AO header contracts",
+      "finding": "Studio projectid/logstreamid: not selected (Galileo destination). Public standalone AO projectid/agentstreamid: not selected, not applicable to Galileo. Splunk Observability Studio local gateway: not inspected, availability and endpoint unverified; not proposed for this Galileo route.",
+      "source": "repository source scan"
+    },
+    {
+      "check": "Galileo lifecycle",
+      "finding": "GalileoLogger registers atexit(self.terminate) and the app flushes per native turn; Agent Control observability registers its own atexit flush. OTel tracer and logger providers are force_flushed/shut down in lifespan.",
+      "source": "backend/app/main.py:663-667, backend/app/telemetry/otel.py:436-451, .venv/lib/python3.14/site-packages/galileo/logger/logger.py:264,2255"
+    },
+    {
+      "check": "Content capture mode",
+      "finding": "TRACELOOP_TRACE_CONTENT unset -> OpenLLMetry defaults to full content capture (prompts, system instructions, tool definitions, tool args/results). App spans also write full retrieved documents and rerank inputs/outputs. Only base64 media is scrubbed; no redaction, message/part caps or byte limits.",
+      "source": ".venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/utils.py:49-52, backend/app/telemetry/otel.py:239-271, backend/app/agent/tools.py:213-246"
+    },
+    {
+      "check": "Metric applicability: gen_ai.client.inference.duration",
+      "finding": "Histogram s, current inference metric; applicable to every ChatOpenAI call (assistant node, steer revision); not emitted (no MeterProvider; OpenLLMetry emits legacy gen_ai.client.operation.duration instead). Disposition: required via metrics pipeline, keep legacy alias.",
+      "source": "semantic-conventions-genai main docs/gen-ai/gen-ai-metrics.md (fetched 2026-11-20); backend/app/telemetry/otel.py"
+    },
+    {
+      "check": "Metric applicability: gen_ai.client.inference.usage.input_tokens / output_tokens",
+      "finding": "Counters with gen_ai.token.modality; applicable (stream_usage=True supplies usage); not emitted. Disposition: recommended additive alongside legacy gen_ai.client.token.usage.",
+      "source": "semantic-conventions-genai gen-ai-token-metrics.md (2026-11-20); backend/app/providers.py:84"
+    },
+    {
+      "check": "Metric applicability: gen_ai.client.token.usage",
+      "finding": "Legacy histogram created by OpenLLMetry 0.61.0 with gen_ai.token.type; applicable; dropped today. Disposition: required compatibility contract once a MeterProvider exists.",
+      "source": ".venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/__init__.py:106-110"
+    },
+    {
+      "check": "Metric applicability: gen_ai.client.operation.duration",
+      "finding": "Current spec says SHOULD NOT be reported for inference/embeddings/tool/agent/retrieval; OpenLLMetry records it for chat. Disposition: preserve as existing producer contract, do not add new inference producers to it.",
+      "source": "semantic-conventions-genai gen-ai-metrics.md (2026-11-20)"
+    },
+    {
+      "check": "Metric applicability: gen_ai.client.embeddings.duration",
+      "finding": "Applicable (OllamaEmbeddings for query and ingest); not emitted; recommended.",
+      "source": "backend/app/rag/vector_store.py:13-19"
+    },
+    {
+      "check": "Metric applicability: gen_ai.execute_tool.duration",
+      "finding": "Applicable to calculator and query_customer_db; not emitted; recommended.",
+      "source": "backend/app/agent/tools.py:63-125"
+    },
+    {
+      "check": "Metric applicability: gen_ai.client.invoke_agent.duration / gen_ai.invoke_agent.inference_calls / gen_ai.invoke_agent.tool_calls",
+      "finding": "Applicable to the Agent Chat turn; not emitted; recommended (agent turn outcome metrics).",
+      "source": "backend/app/main.py:816-990"
+    },
+    {
+      "check": "Metric applicability: gen_ai.client.inference.time_to_first_chunk",
+      "finding": "Applicable (streaming=True) and observable in the SSE loop; not emitted; deferred unless TTFT detectors are wanted.",
+      "source": "backend/app/main.py:909-915"
+    },
+    {
+      "check": "Metric applicability: gen_ai.server.*",
+      "finding": "N/A: the service is a GenAI client; Ollama/OpenAI/OpenRouter own server metrics.",
+      "source": "backend/app/providers.py"
+    },
+    {
+      "check": "Producer receipt: agent turn",
+      "finding": "Agent Chat turn -> app tracer.start_as_current_span('invoke_agent Agent Chat', INTERNAL) under 'POST /chat' SERVER span -> opentelemetry-sdk 1.42.1 -> sets operation/provider/request.model/agent.name/conversation.id/input+output messages -> source-covered, duplicate graph agent node remaining.",
+      "source": "backend/app/telemetry/otel.py:289-310"
+    },
+    {
+      "check": "Producer receipt: model call",
+      "finding": "assistant_node model_with_tools.ainvoke and _revise_for_steer model.ainvoke -> OpenLLMetry TraceloopCallbackHandler on_chat_model_start/_create_llm_span (CLIENT, name '{Display}.chat') -> opentelemetry-instrumentation-langchain 0.61.0 -> provider name via app monkeypatch of callback_handler.detect_vendor_from_class -> spans source-covered; streamed output messages, span name and provider hook remaining.",
+      "source": "backend/app/agent/graph.py:229, backend/app/main.py:313-327, backend/app/telemetry/otel.py:417-426"
+    },
+    {
+      "check": "Producer receipt: tool calls",
+      "finding": "ToolNode calculator / query_customer_db -> OpenLLMetry 'execute_tool {name}' with gen_ai.tool.name/type/description, gen_ai.tool.call.arguments/result -> vendor gen_ai.input.messages/output.messages mapping and gen_ai.agent.name on the tool span remaining.",
+      "source": "backend/app/agent/tools.py:63-125, .venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/callback_handler.py:395-446,882,910"
+    },
+    {
+      "check": "Producer receipt: retrieval",
+      "finding": "retrieve_context -> app span 'retrieve knowledge_base' (CLIENT, OpenInference RETRIEVER + db.*) -> no gen_ai.operation.name=retrieval / gen_ai.data_source.id / gen_ai.retrieval.query.text / gen_ai.retrieval.documents; embeddings call inside similarity search has no span.",
+      "source": "backend/app/agent/tools.py:189-246"
+    },
+    {
+      "check": "Producer receipt: native Galileo path",
+      "finding": "Native domains (default bank) with Agent Control enabled and otel sink off: GalileoLogger.start_trace/add_retriever_span/add_llm_span/add_tool_span/conclude/flush owns the Galileo trace; all OTel spans marked telemetry.apm_only and dropped from Galileo by the collector routing connector.",
+      "source": "backend/app/main.py:486-668, backend/app/main.py:781-808, observability/collector/otel-collector.galileo.yaml:87-100"
+    },
+    {
+      "check": "Lifecycle: SSE turn",
+      "finding": "Success: spans end when the generator completes. Error: turn span records exception and ERROR status; server span keeps http.response.status_code=200 and no error. Client disconnect/cancel: generator close ends spans via context managers but no cancel outcome attribute. Pre-span early returns (unknown provider/domain, attachment rejection) emit no span.",
+      "source": "backend/app/main.py:741-765, backend/app/main.py:920-930, backend/app/telemetry/otel.py:313-321"
+    },
+    {
+      "check": "Secret handling",
+      "finding": ".env was inspected for key names and non-secret routing values only; no secret values were copied into this audit.",
+      "source": ".env"
+    }
+  ],
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/healthz"
+    },
+    {
+      "method": "GET",
+      "path": "/providers"
+    },
+    {
+      "method": "GET",
+      "path": "/attachments/limits"
+    },
+    {
+      "method": "POST",
+      "path": "/attachments"
+    },
+    {
+      "method": "DELETE",
+      "path": "/attachments/{attachment_id}"
+    },
+    {
+      "method": "GET",
+      "path": "/domains"
+    },
+    {
+      "method": "POST",
+      "path": "/chat"
+    },
+    {
+      "method": "GET",
+      "path": "/"
+    },
+    {
+      "method": "GET",
+      "path": "/{static asset}"
+    }
+  ],
+  "signal_flow": {
+    "component_flow_map": "Browser UI -> FastAPI app (uvicorn) [GAP: HTTP route coverage] [GAP: Resource identity]\n  POST /chat SSE -> 'POST /chat' SERVER span [SOURCE-COVERED] [GAP: Chat turn error attribution]\n    -> 'invoke_agent Agent Chat' turn span [SOURCE-COVERED] [GAP: Agent turn outcome metrics]\n      -> guardrail input/output spans (Agent Control) [SOURCE-COVERED]\n      -> LangGraph 'Agent Graph.workflow' second invoke_agent node [GAP: Agent turn span ownership] [GAP: Agent graph span relabel]\n        -> retrieve_context -> 'retrieve knowledge_base' / rerank / prompt-augmentation [GAP: Retrieval span semantics]\n          -> Ollama embeddings + PGVector (Postgres) [GAP: Embedding and RAG ingest telemetry] [GAP: Dependency client spans]\n        -> assistant node ChatOpenAI '{Display}.chat' spans [GAP: Model call span semantics] [GAP: GenAI content capture bounds]\n        -> ToolNode 'execute_tool calculator' / 'execute_tool query_customer_db' -> SQLite [GAP: Tool execution spans]\n  POST /attachments -> SERVER span + OCR/extract child spans [SOURCE-COVERED]\n  lifespan -> RAG ingest_all at startup [GAP: Embedding and RAG ingest telemetry]\nOpenLLMetry histograms -> global no-op MeterProvider [GAP: OTel metrics pipeline]\nRoot logger -> LoggingHandler -> OTLP /v1/logs [GAP: Log bridge and signal endpoints]\nTracerProvider -> MediaScrubbingSpanExporter -> OTLP/HTTP collector :4318 [SOURCE-COVERED]\nCollector (compose) traces/in -> routing by domain.name -> Galileo per-domain logstreams + Splunk APM [SOURCE-COVERED] [GAP: Galileo log stream binding]\nCollector (compose/k8s) metrics + logs pipelines [GAP: Collector signal pipelines]\nNative domain turn -> GalileoLogger (start_trace/add_*_span/conclude/flush, atexit terminate) [SOURCE-COVERED]"
+  },
+  "current_instrumentation": {
+    "spans": [
+      {
+        "name": "POST /chat",
+        "source": "backend/app/telemetry/otel.py:313-321 via backend/app/main.py:791,816",
+        "type": "custom",
+        "kind": "SERVER"
+      },
+      {
+        "name": "POST /attachments",
+        "source": "backend/app/main.py:416",
+        "type": "custom",
+        "kind": "SERVER"
+      },
+      {
+        "name": "invoke_agent Agent Chat",
+        "source": "backend/app/telemetry/otel.py:289-310",
+        "type": "custom",
+        "kind": "INTERNAL"
+      },
+      {
+        "name": "guardrail input",
+        "source": "backend/app/telemetry/otel.py:323-328 via backend/app/main.py:836",
+        "type": "custom"
+      },
+      {
+        "name": "guardrail output",
+        "source": "backend/app/telemetry/otel.py:323-328 via backend/app/main.py:939",
+        "type": "custom"
+      },
+      {
+        "name": "retrieve knowledge_base",
+        "source": "backend/app/agent/tools.py:194-246",
+        "type": "custom",
+        "kind": "CLIENT"
+      },
+      {
+        "name": "rerank documents",
+        "source": "backend/app/agent/tools.py:250-284",
+        "type": "custom"
+      },
+      {
+        "name": "prompt-augmentation",
+        "source": "backend/app/agent/tools.py:290-320",
+        "type": "custom"
+      },
+      {
+        "name": "validate attachment",
+        "source": "backend/app/attachments/processing.py:253",
+        "type": "custom"
+      },
+      {
+        "name": "extract text",
+        "source": "backend/app/attachments/processing.py:157,237,270",
+        "type": "custom"
+      },
+      {
+        "name": "normalize image",
+        "source": "backend/app/attachments/processing.py:95",
+        "type": "custom"
+      },
+      {
+        "name": "ocr pdf",
+        "source": "backend/app/attachments/processing.py:184",
+        "type": "custom"
+      },
+      {
+        "name": "OCR span (caller-supplied name)",
+        "source": "backend/app/attachments/processing.py:82-90",
+        "type": "custom"
+      },
+      {
+        "name": "Agent Graph.workflow",
+        "source": "OpenLLMetry 0.61.0 callback_handler _create_task_span; run_name at backend/app/main.py:904",
+        "type": "auto"
+      },
+      {
+        "name": "execute_task retrieve_context",
+        "source": "OpenLLMetry task span; node at backend/app/agent/graph.py:297",
+        "type": "auto"
+      },
+      {
+        "name": "execute_task <Domain> Assistant",
+        "source": "OpenLLMetry task span; node at backend/app/agent/graph.py:298",
+        "type": "auto"
+      },
+      {
+        "name": "execute_task tools",
+        "source": "OpenLLMetry task span; node at backend/app/agent/graph.py:299",
+        "type": "auto"
+      },
+      {
+        "name": "execute_task validate_answer",
+        "source": "OpenLLMetry task span; node at backend/app/agent/graph.py:300",
+        "type": "auto"
+      },
+      {
+        "name": "Ollama.chat / OpenAI.chat / OpenRouter.chat",
+        "source": "OpenLLMetry _create_llm_span; name=cfg.display at backend/app/providers.py:80",
+        "type": "auto",
+        "kind": "CLIENT"
+      },
+      {
+        "name": "execute_tool calculator",
+        "source": "OpenLLMetry tool span; backend/app/agent/tools.py:63",
+        "type": "auto"
+      },
+      {
+        "name": "execute_tool query_customer_db",
+        "source": "OpenLLMetry tool span; backend/app/agent/tools.py:101",
+        "type": "auto"
+      }
+    ],
+    "metrics": [
+      {
+        "name": "gen_ai.client.operation.duration",
+        "source": ".venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/__init__.py:99",
+        "type": "auto (dropped: no MeterProvider)"
+      },
+      {
+        "name": "gen_ai.client.token.usage",
+        "source": ".venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/__init__.py:106",
+        "type": "auto (dropped: no MeterProvider)"
+      },
+      {
+        "name": "postgresql.* receiver metrics (collector-owned DB monitoring)",
+        "source": "observability/collector/otel-collector.apm-dbmon.yaml:1-20",
+        "type": "collector receiver, not app-emitted"
+      }
+    ],
+    "logs": [
+      {
+        "integration": "SDK LoggingHandler -> LoggerProvider -> OTLPLogExporter /v1/logs",
+        "source": "backend/app/telemetry/otel.py:378-390",
+        "detail": "Root logger INFO; filters opentelemetry.* records; deprecated handler in SDK 1.42.1; trace/span IDs attached from active context."
+      },
+      {
+        "integration": "stdout logging.basicConfig(INFO)",
+        "source": "backend/app/main.py:66",
+        "detail": "Preserved console sink; no trace IDs in the format."
+      },
+      {
+        "integration": "Collector logs/app otlp -> splunk_hec/local",
+        "source": "observability/collector/otel-collector.apm-dbmon.yaml:70-73",
+        "detail": "Compose only; operator-owned local Splunk HEC destination."
+      }
+    ],
+    "incident_readiness": [
+      {
+        "area": "HTTP route coverage",
+        "status": "partial",
+        "evidence": "Only POST /chat and POST /attachments have SERVER spans (backend/app/main.py:416,791,816); other routes have none; no http.server.request.duration.",
+        "required_signals": "SERVER span per route with http.route + http.response.status_code; http.server.request.duration histogram",
+        "impact": "Route latency/error detectors and APM service map miss most of the API surface."
+      },
+      {
+        "area": "Chat turn error attribution",
+        "status": "partial",
+        "evidence": "Early SSE error returns at backend/app/main.py:745,753,762 emit no span; server span hard-codes status 200 and never goes ERROR (backend/app/telemetry/otel.py:320).",
+        "required_signals": "error.type + ERROR status on POST /chat server and turn spans for rejected/failed turns",
+        "impact": "Failed chat turns are invisible to error-rate detectors."
+      },
+      {
+        "area": "Resource identity",
+        "status": "partial",
+        "evidence": "backend/app/telemetry/otel.py:359-364 overwrites operator deployment.environment; no service.version; no deployment.environment.name.",
+        "required_signals": "service.name, service.version, deployment.environment.name (+ legacy alias) honouring OTEL_RESOURCE_ATTRIBUTES",
+        "impact": "Environment filters and release comparison in Splunk APM are unreliable."
+      },
+      {
+        "area": "Collector signal pipelines",
+        "status": "partial",
+        "evidence": "Compose collector has no otlp metrics pipeline (observability/collector/otel-collector.apm-dbmon.yaml:60-77); k8s collector has traces only (deploy/k8s/otel-collector.yaml:35-40).",
+        "required_signals": "otlp metrics pipeline to Splunk; otlp logs pipeline in k8s",
+        "impact": "App metrics and k8s logs would be dropped at the collector."
+      },
+      {
+        "area": "Dependency client spans",
+        "status": "partial",
+        "evidence": "No httpx/sqlalchemy/psycopg/sqlite3 instrumentation (backend/requirements.txt).",
+        "required_signals": "HTTP client spans to model gateways, Postgres/pgvector and SQLite client spans",
+        "impact": "Provider/DB latency cannot be separated from model latency."
+      },
+      {
+        "area": "Log bridge and signal endpoints",
+        "status": "partial",
+        "evidence": "Deprecated SDK LoggingHandler; endpoint= overrides signal-specific env (backend/app/telemetry/otel.py:370-390).",
+        "required_signals": "opentelemetry-instrumentation-logging bridge; honour OTEL_EXPORTER_OTLP_*_ENDPOINT and OTEL_LOGS_EXPORTER",
+        "impact": "Future SDK upgrade can break logs; operators cannot redirect per signal."
+      },
+      {
+        "area": "Trace export and shutdown",
+        "status": "covered",
+        "evidence": "BatchSpanProcessor + force_flush/shutdown in lifespan (backend/app/telemetry/otel.py:436-451, backend/app/main.py:117-119).",
+        "required_signals": "Tracer/logger provider flush and shutdown",
+        "impact": "Pending spans drain on graceful shutdown."
+      }
+    ]
+  },
+  "genai_readiness": [
+    {
+      "surface": "Agent turn span ownership",
+      "status": "partial",
+      "evidence": "App 'invoke_agent Agent Chat' (backend/app/telemetry/otel.py:289-310) plus OpenLLMetry 'Agent Graph.workflow' with gen_ai.operation.name=invoke_agent for the same turn (backend/app/main.py:900-905).",
+      "required_signals": "Exactly one invoke_agent node per turn (gen_ai.agent.name=Agent Chat)",
+      "owner": "App-owned + patchable (consumer decision: Galileo rendering)",
+      "acceptance_criteria": "Representative trace shows one invoke_agent node per turn with expected LLM/tool counts.",
+      "impact": "Duplicate agent nodes inflate agent counts and confuse trace views."
+    },
+    {
+      "surface": "Model call span semantics",
+      "status": "partial",
+      "evidence": "OpenLLMetry '{Display}.chat' CLIENT spans with request/response model, usage, finish reasons; provider name via private monkeypatch (backend/app/telemetry/otel.py:417-426); streamed output messages empty per backend/app/telemetry/otel.py:274-286.",
+      "required_signals": "chat {gen_ai.request.model} naming, gen_ai.provider.name via supported hook, gen_ai.input.messages, gen_ai.output.messages, gen_ai.system_instructions, gen_ai.tool.definitions, gen_ai.response.finish_reasons, usage tokens, error.type",
+      "owner": "App-owned + patchable",
+      "acceptance_criteria": "Each chat span carries populated, redacted input/output messages and provider/model identity without private-symbol patching.",
+      "impact": "Streamed answers are missing on model spans; provider labelling can silently break on upgrade."
+    },
+    {
+      "surface": "Tool execution spans",
+      "status": "partial",
+      "evidence": "OpenLLMetry execute_tool spans carry gen_ai.tool.call.arguments/result and description.",
+      "required_signals": "gen_ai.input.messages and gen_ai.output.messages on each tool span, gen_ai.agent.name, gen_ai.conversation.id, error.type for SQL/policy failures",
+      "owner": "App-owned + patchable",
+      "acceptance_criteria": "calculator and query_customer_db spans each carry redacted arguments/result plus vendor message mappings.",
+      "impact": "Galileo/Splunk tool views show incomplete I/O; blocked SQL is not classified."
+    },
+    {
+      "surface": "Retrieval span semantics",
+      "status": "partial",
+      "evidence": "'retrieve knowledge_base' uses OpenInference + db.* only (backend/app/agent/tools.py:194-246).",
+      "required_signals": "retrieval {data_source} span with gen_ai.operation.name=retrieval, gen_ai.data_source.id, gen_ai.retrieval.query.text, gen_ai.retrieval.documents, error.type",
+      "owner": "App-owned + patchable",
+      "acceptance_criteria": "Retrieval span is semconv-classified and keeps existing OpenInference attributes.",
+      "impact": "GenAI-aware backends do not classify RAG retrieval."
+    },
+    {
+      "surface": "Embedding and RAG ingest telemetry",
+      "status": "missing",
+      "evidence": "OllamaEmbeddings calls and startup ingest_all have no spans or metrics (backend/app/rag/ingest.py:105).",
+      "required_signals": "embeddings {model} spans, gen_ai.client.embeddings.duration, ingest span with chunk count and outcome",
+      "owner": "App-owned + patchable",
+      "acceptance_criteria": "Query embedding span nests under retrieval; ingest emits outcome and chunk count per collection.",
+      "impact": "Embedding latency and stale/empty knowledge bases go undetected."
+    },
+    {
+      "surface": "GenAI content capture bounds",
+      "status": "partial",
+      "evidence": "Full content captured by default; only base64 media scrubbed (backend/app/telemetry/otel.py:239-271).",
+      "required_signals": "Redacted, bounded content attributes (16 messages, 64 parts, 8192 UTF-8 bytes) plus truncation marker on every exporter path",
+      "owner": "App-owned + patchable",
+      "acceptance_criteria": "Sentinel email/token absent from exported spans; oversize content truncated to valid JSON with marker.",
+      "impact": "Unbounded prompts, documents and SQL rows can exceed export limits or leak sensitive data."
+    },
+    {
+      "surface": "OTel metrics pipeline",
+      "status": "missing",
+      "evidence": "No MeterProvider; OpenLLMetry histograms dropped.",
+      "required_signals": "MeterProvider + OTLP metric exporter; gen_ai.client.token.usage, gen_ai.client.operation.duration, gen_ai.client.inference.duration",
+      "owner": "App-owned + patchable",
+      "acceptance_criteria": "Metric export observed with service resource identity.",
+      "impact": "No latency/token detectors are possible."
+    },
+    {
+      "surface": "Agent turn outcome metrics",
+      "status": "missing",
+      "evidence": "agent.result set as span attribute only; no turn/guardrail/tool-count metrics.",
+      "required_signals": "gen_ai.client.invoke_agent.duration, gen_ai.invoke_agent.inference_calls, gen_ai.invoke_agent.tool_calls, guardrail decision counter, retrieval empty counter",
+      "owner": "App-owned + patchable",
+      "acceptance_criteria": "Completed, blocked and error turns each record one datapoint with low-cardinality outcome.",
+      "impact": "Guardrail spikes and fan-out regressions cannot be alerted on."
+    },
+    {
+      "surface": "Guardrail decision spans",
+      "status": "covered",
+      "evidence": "guardrail input/output spans with guardrail.action/allowed/reason (backend/app/telemetry/otel.py:323-345, backend/app/main.py:836-978).",
+      "required_signals": "guardrail stage/action/allowed span attributes",
+      "owner": "Already covered",
+      "acceptance_criteria": "Allowed and blocked turns show guardrail spans.",
+      "impact": "Policy decisions are visible per trace."
+    },
+    {
+      "surface": "Conversation correlation",
+      "status": "covered",
+      "evidence": "gen_ai.conversation.id + session.id on turn span (backend/app/telemetry/otel.py:304-306); OpenLLMetry sets conversation id from thread_id.",
+      "required_signals": "gen_ai.conversation.id on spans only",
+      "owner": "Already covered",
+      "acceptance_criteria": "Not used as a metric dimension.",
+      "impact": "Turns join per conversation."
+    },
+    {
+      "surface": "Galileo project binding",
+      "status": "covered",
+      "evidence": "GALILEO_PROJECT consumed by collector exporter headers (observability/collector/otel-collector.galileo.yaml:23-65) and GalileoLogger (backend/app/agent/agent_control.py:151).",
+      "required_signals": "project binding on every Galileo route",
+      "owner": "Already covered",
+      "acceptance_criteria": "Collector and logger read the same GALILEO_PROJECT.",
+      "impact": "Traces land in one Galileo project."
+    },
+    {
+      "surface": "Galileo log stream binding",
+      "status": "partial",
+      "evidence": "OTel path routes bank turns to static logstream 'bank' (observability/collector/otel-collector.galileo.yaml:23-29); native/Agent Control path uses AGENT_CONTROL_LOG_STREAM or GALILEO_LOG_STREAM (backend/app/agent/agent_control.py:146-189); otel sink control spans carry that logstreamid while the rest of the trace goes to 'bank'; k8s collector sends every domain to GALILEO_LOG_STREAM (deploy/k8s/otel-collector.yaml:28-33).",
+      "required_signals": "One configured log stream per domain, consumed from env by collector and logger, identical across native/OTel/otel-sink modes and compose/k8s",
+      "owner": "App-owned + patchable",
+      "acceptance_criteria": "A bank turn in each mode lands in one and the same configured log stream.",
+      "impact": "The same agent's traces split across Galileo log streams depending on mode, breaking evaluation and Agent Control views."
+    },
+    {
+      "surface": "Galileo runtime routing",
+      "status": "covered",
+      "evidence": "Collector routing connector by domain.name and telemetry.apm_only (observability/collector/otel-collector.galileo.yaml:87-114); native logger for native domains.",
+      "required_signals": "Per-domain routing and APM-only exclusion",
+      "owner": "Already covered",
+      "acceptance_criteria": "APM-only spans never reach Galileo exporters.",
+      "impact": "One Galileo trace per turn."
+    },
+    {
+      "surface": "Galileo logger lifecycle",
+      "status": "covered",
+      "evidence": "Per-turn logger.flush() (backend/app/main.py:663-667); GalileoLogger atexit terminate (galileo 2.3.0 logger.py:264,2255).",
+      "required_signals": "flush per turn, terminate at process exit",
+      "owner": "Already covered",
+      "acceptance_criteria": "Source-covered; runtime flush not proven by this audit.",
+      "impact": "Native traces drain on exit."
+    },
+    {
+      "surface": "Evaluation runtime",
+      "status": "covered",
+      "evidence": "eval/run_experiment.py:232-251,600-617 uses GalileoSpanProcessor and force_flush; separate from the live runtime.",
+      "required_signals": "Separate eval export and flush",
+      "owner": "Already covered",
+      "acceptance_criteria": "Does not close or replace live-runtime assessment.",
+      "impact": "Experiments export independently."
+    }
+  ],
+  "findings": [
+    {
+      "id": "OTEL-001",
+      "title": "Add a MeterProvider so GenAI and HTTP metrics are exported",
+      "severity": "high",
+      "priority": "required",
+      "effort": "small",
+      "area": "OTel metrics pipeline",
+      "gap": "No MeterProvider is configured; OpenLLMetry's gen_ai.client.operation.duration and gen_ai.client.token.usage histograms bind to the global no-op provider and are dropped.",
+      "impact": "There are no latency, token or error-rate metrics, so detectors for slow models or token spikes cannot exist.",
+      "product_outcome": "Operators should see model latency and token usage charts per provider/model in Splunk Observability Cloud.",
+      "required_fix": "In setup_telemetry() create a MeterProvider with a PeriodicExportingMetricReader(OTLPMetricExporter http/protobuf, <endpoint>/v1/metrics) sharing the tracer Resource, register it globally, pass meter_provider to LangchainInstrumentor().instrument(), and shut it down in shutdown_telemetry(). Preserve existing OpenLLMetry metric names as compatibility contracts.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "runtime.metrics.export",
+        "runtime.otlp.nondefault_port"
+      ],
+      "evidence": [
+        "backend/app/telemetry/otel.py:347-433",
+        ".venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/__init__.py:95-110"
+      ],
+      "acceptance_criteria": [
+        "gen_ai.client.token.usage and gen_ai.client.operation.duration datapoints are collected for a chat turn.",
+        "Metrics carry the same service.name/deployment resource as traces.",
+        "shutdown_telemetry() flushes and shuts down the MeterProvider exactly once."
+      ],
+      "constraints": [
+        "Do not use conversation, session or request IDs as metric attributes.",
+        "Keep TELEMETRY_ENABLED=false as a full opt-out."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "configuration",
+          "name": "MeterProvider + OTLPMetricExporter",
+          "attributes": [
+            "service.name"
+          ],
+          "product_view": "Metric finder"
+        },
+        {
+          "type": "metric",
+          "name": "gen_ai.client.token.usage",
+          "attributes": [
+            "gen_ai.operation.name",
+            "gen_ai.provider.name",
+            "gen_ai.request.model",
+            "gen_ai.token.type"
+          ],
+          "product_view": "Token usage chart"
+        },
+        {
+          "type": "metric",
+          "name": "gen_ai.client.operation.duration",
+          "attributes": [
+            "gen_ai.operation.name",
+            "gen_ai.provider.name",
+            "gen_ai.request.model",
+            "error.type"
+          ],
+          "product_view": "Model latency chart"
+        }
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-002",
+      "title": "Add collector metrics and logs pipelines for app OTLP data",
+      "severity": "high",
+      "priority": "required",
+      "effort": "small",
+      "area": "Collector signal pipelines",
+      "gap": "The compose collector has no otlp metrics pipeline and the k8s collector only has a traces pipeline, so app metrics (and k8s app logs) have nowhere to go.",
+      "impact": "Even after the app exports metrics/logs, the collector would reject or drop them.",
+      "product_outcome": "App metrics should appear in Splunk Observability Cloud and k8s app logs should reach a logs destination.",
+      "required_fix": "Add a metrics/app pipeline (receivers: [otlp], processors: [batch], exporters: [signalfx]) to observability/collector/otel-collector.apm-dbmon.yaml; add metrics and logs pipelines with otlp receivers to deploy/k8s/otel-collector.yaml using an operator-chosen exporter.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "collector.pipelines.validate"
+      ],
+      "evidence": [
+        "observability/collector/otel-collector.apm-dbmon.yaml:60-77",
+        "deploy/k8s/otel-collector.yaml:1-40"
+      ],
+      "acceptance_criteria": [
+        "Collector validate passes for every edited config.",
+        "An app metric sent to the collector is forwarded by the metrics/app pipeline."
+      ],
+      "constraints": [
+        "Do not add Splunk credentials to the app; keep them in collector env.",
+        "Preserve existing traces/in routing and dbmon pipelines."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "configuration",
+          "name": "collector metrics/app pipeline",
+          "attributes": [],
+          "product_view": "Collector pipeline"
+        },
+        {
+          "type": "configuration",
+          "name": "k8s collector logs + metrics pipelines",
+          "attributes": [],
+          "product_view": "Collector pipeline"
+        }
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-003",
+      "title": "Cover every HTTP route with server spans and request metrics",
+      "severity": "high",
+      "priority": "required",
+      "effort": "medium",
+      "area": "HTTP route coverage",
+      "dependencies": [
+        "OTEL-001"
+      ],
+      "gap": "FastAPI instrumentation is disabled; GET /healthz, /providers, /domains, /attachments/limits, DELETE /attachments/{attachment_id} and GET / have no spans, and no route emits http.server.request.duration. opentelemetry-instrumentation-fastapi is declared but unused.",
+      "impact": "APM route views and latency/error detectors only see two of nine routes.",
+      "product_outcome": "Operators should filter APM by every route template and chart request latency and error rate per route.",
+      "required_fix": "Instrument the app with FastAPIInstrumentor.instrument_app(app, excluded_urls='chat,attachments') at module level before serving (not in lifespan), keeping the manual POST /chat and POST /attachments SERVER spans; record http.server.request.duration for those two manual spans with http.route and status.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "http.routes.success"
+      ],
+      "evidence": [
+        "backend/app/telemetry/otel.py:394-399",
+        "backend/app/main.py:123-133",
+        "backend/app/main.py:356-475",
+        "backend/requirements.txt:30"
+      ],
+      "acceptance_criteria": [
+        "Each listed route yields one SERVER span named '<METHOD> <route template>'.",
+        "POST /chat still yields exactly one trace per turn.",
+        "http.server.request.duration exists for every route."
+      ],
+      "constraints": [
+        "Use route templates, never raw attachment IDs.",
+        "Do not reintroduce the detached empty POST /chat trace."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "GET /healthz",
+          "attributes": [
+            "http.route",
+            "http.response.status_code"
+          ],
+          "product_view": "APM endpoint list"
+        },
+        {
+          "type": "span",
+          "name": "DELETE /attachments/{attachment_id}",
+          "attributes": [
+            "http.route",
+            "http.response.status_code"
+          ],
+          "product_view": "APM endpoint list"
+        },
+        {
+          "type": "metric",
+          "name": "http.server.request.duration",
+          "attributes": [
+            "http.route",
+            "http.request.method",
+            "http.response.status_code"
+          ],
+          "product_view": "Route latency chart"
+        }
+      ],
+      "status": "proposed",
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-004",
+      "title": "Attribute failed chat turns to an error span",
+      "severity": "high",
+      "priority": "required",
+      "effort": "small",
+      "area": "Chat turn error attribution",
+      "gap": "Unknown provider, unknown domain and attachment rejections return an SSE error before any span exists; agent failures mark only the turn span, and the server span always reports status 200.",
+      "impact": "Error-rate detectors on POST /chat miss rejected and failed turns.",
+      "product_outcome": "Failed chat turns should show as errored POST /chat traces with a clear error type.",
+      "required_fix": "Open the POST /chat server span before request validation; on each early return set error.type (unknown_provider, unknown_domain, attachment_rejected) and ERROR status; on agent exceptions set ERROR and error.type on the server span too; stop hard-coding http.response.status_code at span start.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "http.chat.failure"
+      ],
+      "evidence": [
+        "backend/app/main.py:741-765",
+        "backend/app/main.py:920-930",
+        "backend/app/telemetry/otel.py:313-321"
+      ],
+      "acceptance_criteria": [
+        "Each rejected turn emits one POST /chat span with ERROR status and the expected error.type.",
+        "Successful turns remain OK."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "POST /chat",
+          "attributes": [
+            "error.type",
+            "http.route"
+          ],
+          "product_view": "APM errors by endpoint"
+        }
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "constraints": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-005",
+      "title": "Respect operator resource attributes and add service.version",
+      "severity": "high",
+      "priority": "required",
+      "effort": "small",
+      "area": "Resource identity",
+      "gap": "Resource.create() hard-sets deployment.environment from settings (default 'demo'), overriding OTEL_RESOURCE_ATTRIBUTES; no service.version or deployment.environment.name.",
+      "impact": "Environment filters and release comparisons in APM are unreliable.",
+      "product_outcome": "Operators should filter traces, metrics and logs by the real environment and release version.",
+      "required_fix": "Build the resource so OTEL_RESOURCE_ATTRIBUTES/OTEL_SERVICE_NAME win, set deployment.environment.name and keep deployment.environment as an alias for existing APM/collector consumers, and add service.version from build metadata.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "runtime.resource.identity"
+      ],
+      "evidence": [
+        "backend/app/telemetry/otel.py:359-364",
+        "backend/app/config.py:116-117",
+        "observability/collector/otel-collector.apm-dbmon.yaml:26-30"
+      ],
+      "acceptance_criteria": [
+        "Operator OTEL_RESOURCE_ATTRIBUTES values are preserved.",
+        "service.version is present on all signals.",
+        "deployment.environment alias is still emitted."
+      ],
+      "constraints": [
+        "Do not remove deployment.environment; Splunk APM environment views depend on it."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "resource",
+          "name": "service resource",
+          "attributes": [
+            "service.name",
+            "service.version",
+            "deployment.environment.name",
+            "deployment.environment"
+          ],
+          "product_view": "APM environment selector"
+        }
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-006",
+      "title": "Decide the single owner of the invoke_agent node",
+      "severity": "high",
+      "priority": "required",
+      "effort": "decision",
+      "area": "Agent turn span ownership",
+      "gap": "Each turn has two invoke_agent nodes: the app root 'invoke_agent Agent Chat' and OpenLLMetry's 'Agent Graph.workflow' (gen_ai.agent.name=Agent Graph) for the same LangGraph run.",
+      "impact": "Agent counts double and Galileo/Splunk agent views show two agents per turn.",
+      "product_outcome": "Agent trace views should show one agent per turn with its model and tool calls underneath.",
+      "required_fix": "Choose whether the app-owned 'invoke_agent Agent Chat' span remains the sole invoke_agent node and the OpenLLMetry graph span is relabelled as a non-agent internal step.",
+      "instrument_mode": "manual decision",
+      "verification_scenarios": [
+        "genai.agent.single_node"
+      ],
+      "decision_owner": "ai_agent_demo maintainer (owner of the Galileo trace rendering contract)",
+      "decision_question": "Should the app-owned 'invoke_agent Agent Chat' span be the only span with gen_ai.operation.name=invoke_agent, with OpenLLMetry's 'Agent Graph.workflow' span relabelled as a non-agent step?",
+      "decision_options": [
+        {
+          "id": "app-turn-canonical",
+          "label": "App turn span is the only agent node",
+          "outcome": "OTEL-007 relabels the graph span through a span processor; Galileo shows one agent.",
+          "unlocks": [
+            "OTEL-007"
+          ]
+        },
+        {
+          "id": "keep-graph-agent-node",
+          "label": "Keep both agent nodes",
+          "outcome": "No instrumentation change; trace coverage stays partial with a documented duplicate.",
+          "unlocks": []
+        }
+      ],
+      "evidence": [
+        "backend/app/telemetry/otel.py:289-310",
+        "backend/app/main.py:900-905",
+        ".venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/callback_handler.py:387-433"
+      ],
+      "acceptance_criteria": [
+        "A recorded answer exists before graph span changes are implemented."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "invoke_agent Agent Chat",
+          "attributes": [
+            "gen_ai.operation.name",
+            "gen_ai.agent.name"
+          ],
+          "product_view": "Agent trace view"
+        }
+      ],
+      "follow_up_actions": [
+        "Answer the decision in otel.html, then select OTEL-007 if it is unlocked and run $otel-instrument."
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "constraints": []
+    },
+    {
+      "id": "OTEL-007",
+      "title": "Relabel the LangGraph graph span as a non-agent step",
+      "severity": "high",
+      "priority": "required",
+      "effort": "small",
+      "area": "Agent graph span relabel",
+      "dependencies": [
+        "OTEL-006"
+      ],
+      "gap": "OpenLLMetry marks the 'Agent Graph' run as invoke_agent, duplicating the app's agent node.",
+      "impact": "Duplicate agent nodes skew agent and tool counts.",
+      "product_outcome": "Each turn should show exactly one agent node with correct LLM and tool counts beneath it.",
+      "required_fix": "Add a SpanProcessor (alongside _DomainStampingSpanProcessor) that, for spans from the OpenLLMetry langchain scope with traceloop.span.kind=workflow, rewrites gen_ai.operation.name away from invoke_agent and removes gen_ai.agent.name/gen_ai.agent.id at on_start; keep span parentage and the 'Agent Graph' run name.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "genai.agent.single_node"
+      ],
+      "evidence": [
+        "backend/app/main.py:900-905",
+        "backend/app/telemetry/otel.py:121-145"
+      ],
+      "acceptance_criteria": [
+        "Exactly one invoke_agent span per turn.",
+        "LLM and tool span counts unchanged.",
+        "Graph span remains a child of 'invoke_agent Agent Chat'."
+      ],
+      "constraints": [
+        "Do not disable OpenLLMetry or drop its task/LLM/tool spans."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "Agent Graph.workflow",
+          "attributes": [
+            "traceloop.span.kind"
+          ],
+          "product_view": "Agent trace view"
+        }
+      ],
+      "status": "proposed",
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-008",
+      "title": "Complete model-call spans and remove the private provider patch",
+      "severity": "high",
+      "priority": "required",
+      "effort": "medium",
+      "area": "Model call span semantics",
+      "gap": "OpenLLMetry chat spans are named '{Display}.chat', provider name relies on monkeypatching callback_handler.detect_vendor_from_class, and streamed turns leave gen_ai.output.messages empty on the model span (the app compensates only on the turn root).",
+      "impact": "Model views lose streamed answers and provider labelling can break silently on upgrade.",
+      "product_outcome": "Each model call should show the real provider, requested/response model, redacted input/output messages and token usage.",
+      "required_fix": "Replace the monkeypatch with a SpanProcessor.on_start hook that sets gen_ai.provider.name from active_genai_system on OpenLLMetry CLIENT chat spans; populate gen_ai.output.messages for streamed responses through a supported same-span hook (or record the exact library limitation); name or alias spans 'chat {gen_ai.request.model}' while preserving the existing name for Galileo; keep gen_ai.usage.total_tokens as an existing vendor alias.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "genai.chat.model_call"
+      ],
+      "dependencies": [
+        "OTEL-010"
+      ],
+      "evidence": [
+        "backend/app/telemetry/otel.py:274-286",
+        "backend/app/telemetry/otel.py:411-426",
+        "backend/app/providers.py:76-85",
+        "backend/app/agent/graph.py:229"
+      ],
+      "acceptance_criteria": [
+        "Every chat span carries gen_ai.operation.name=chat, gen_ai.provider.name, gen_ai.request.model, gen_ai.response.model, finish reasons and usage.",
+        "Streamed chat spans carry non-empty redacted gen_ai.output.messages.",
+        "gen_ai.input.messages, gen_ai.system_instructions and gen_ai.tool.definitions are present and bounded.",
+        "No private symbol of the instrumentor is patched."
+      ],
+      "constraints": [
+        "Keep span count unchanged: no app-owned duplicate chat spans."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "chat {gen_ai.request.model}",
+          "attributes": [
+            "gen_ai.operation.name",
+            "gen_ai.provider.name",
+            "gen_ai.request.model",
+            "gen_ai.response.model",
+            "gen_ai.input.messages",
+            "gen_ai.output.messages",
+            "gen_ai.system_instructions",
+            "gen_ai.tool.definitions",
+            "gen_ai.response.finish_reasons",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+            "error.type"
+          ],
+          "product_view": "LLM span detail"
+        }
+      ],
+      "status": "proposed",
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-009",
+      "title": "Give RAG retrieval GenAI retrieval semantics",
+      "severity": "high",
+      "priority": "required",
+      "effort": "small",
+      "area": "Retrieval span semantics",
+      "dependencies": [
+        "OTEL-010"
+      ],
+      "gap": "'retrieve knowledge_base' uses only OpenInference and db.* attributes; 'prompt-augmentation' is labelled execute_tool although no model selects it.",
+      "impact": "GenAI-aware views do not classify retrieval, and tool counts include a pipeline step.",
+      "product_outcome": "RAG retrieval should appear as a retrieval operation per collection, with redacted query and documents, and tool counts should reflect real tool calls.",
+      "required_fix": "On the existing retrieval span add gen_ai.operation.name=retrieval, gen_ai.data_source.id=<collection>, bounded gen_ai.retrieval.query.text and gen_ai.retrieval.documents (typed-parts JSON), rename to 'retrieval {collection}' and keep the existing OpenInference/db.* attributes; remove gen_ai.operation.name=execute_tool from prompt-augmentation while keeping its input/output values.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "genai.retrieval.success",
+        "genai.retrieval.failure"
+      ],
+      "evidence": [
+        "backend/app/agent/tools.py:189-246",
+        "backend/app/agent/tools.py:286-320"
+      ],
+      "acceptance_criteria": [
+        "Retrieval span has gen_ai.operation.name=retrieval and gen_ai.data_source.id.",
+        "gen_ai.retrieval.query.text and gen_ai.retrieval.documents are redacted and bounded.",
+        "prompt-augmentation is not counted as a tool call."
+      ],
+      "constraints": [
+        "Preserve retrieval.documents.* and output.value consumed by Galileo RAG metrics."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "retrieval {collection}",
+          "attributes": [
+            "gen_ai.operation.name",
+            "gen_ai.data_source.id",
+            "gen_ai.retrieval.query.text",
+            "gen_ai.retrieval.documents",
+            "error.type"
+          ],
+          "product_view": "Retrieval span detail"
+        }
+      ],
+      "status": "proposed",
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-010",
+      "title": "Bound and redact captured GenAI content before export",
+      "severity": "high",
+      "priority": "required",
+      "effort": "medium",
+      "area": "GenAI content capture bounds",
+      "gap": "OpenLLMetry content capture is on by default and app spans write full documents and SQL rows; only base64 media is scrubbed.",
+      "impact": "Large prompts and documents can exceed export limits, and emails/keys in prompts or tool results are exported verbatim.",
+      "product_outcome": "Trace content should stay useful while sensitive values are masked and every content attribute fits export limits.",
+      "required_fix": "Extend MediaScrubbingSpanExporter (the one exporter wrapper) to redact emails, bearer tokens and API keys and to bound gen_ai.input.messages, gen_ai.output.messages, gen_ai.system_instructions, gen_ai.tool.definitions, gen_ai.tool.call.arguments, gen_ai.tool.call.result, gen_ai.retrieval.query.text, gen_ai.retrieval.documents, input.value, output.value and retrieval.documents.*.content to 16 messages, 64 parts per message and 8192 UTF-8 bytes per attribute, keeping valid JSON and setting an app.content.truncated attribute; set TRACELOOP_TRACE_CONTENT explicitly in .env.example, compose and k8s.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "genai.content.redaction"
+      ],
+      "evidence": [
+        "backend/app/telemetry/otel.py:239-271",
+        "backend/app/agent/tools.py:213-246",
+        ".venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/utils.py:49-52"
+      ],
+      "acceptance_criteria": [
+        "Sentinel email and API key are absent from exported spans and OTLP payloads.",
+        "Oversize content is truncated to <=8192 bytes with valid JSON and the truncation marker.",
+        "Base64 media scrubbing still works."
+      ],
+      "constraints": [
+        "Do not change business arguments or tool results; sanitize only exported copies."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "all GenAI spans",
+          "attributes": [
+            "gen_ai.input.messages",
+            "gen_ai.output.messages",
+            "gen_ai.system_instructions",
+            "gen_ai.tool.definitions",
+            "gen_ai.tool.call.arguments",
+            "gen_ai.tool.call.result",
+            "gen_ai.retrieval.query.text",
+            "gen_ai.retrieval.documents",
+            "app.content.truncated"
+          ],
+          "product_view": "Span detail content"
+        }
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-011",
+      "title": "Complete tool spans with message mappings and outcomes",
+      "severity": "medium",
+      "priority": "recommended",
+      "effort": "small",
+      "area": "Tool execution spans",
+      "dependencies": [
+        "OTEL-010"
+      ],
+      "gap": "OpenLLMetry tool spans carry arguments/results but not gen_ai.input.messages/gen_ai.output.messages, gen_ai.agent.name, or a classified outcome for denied/steered/failed SQL.",
+      "impact": "Tool views show incomplete I/O and policy blocks look like successes.",
+      "product_outcome": "Each tool call should show its inputs, outputs and a clear allowed/steered/denied/error outcome.",
+      "required_fix": "Via a span processor/hook on OpenLLMetry execute_tool spans, mirror the sanitized arguments/result into gen_ai.input.messages/gen_ai.output.messages, set gen_ai.agent.name=Agent Chat and gen_ai.conversation.id; in query_customer_db set a low-cardinality tool outcome and error.type for SQL errors and denied queries.",
+      "instrument_mode": "fix all",
+      "verification_scenarios": [
+        "genai.tool.calculator",
+        "genai.tool.query_customer_db"
+      ],
+      "evidence": [
+        "backend/app/agent/tools.py:63-125",
+        ".venv/lib/python3.14/site-packages/opentelemetry/instrumentation/langchain/callback_handler.py:882,910"
+      ],
+      "acceptance_criteria": [
+        "calculator and query_customer_db spans each carry gen_ai.tool.call.arguments, gen_ai.tool.call.result, gen_ai.input.messages and gen_ai.output.messages.",
+        "Denied or failed SQL sets error.type without inventing a result."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "execute_tool calculator",
+          "attributes": [
+            "gen_ai.tool.call.arguments",
+            "gen_ai.tool.call.result",
+            "gen_ai.input.messages",
+            "gen_ai.output.messages",
+            "gen_ai.agent.name",
+            "gen_ai.conversation.id"
+          ],
+          "product_view": "Tool span detail"
+        },
+        {
+          "type": "span",
+          "name": "execute_tool query_customer_db",
+          "attributes": [
+            "gen_ai.tool.call.arguments",
+            "gen_ai.tool.call.result",
+            "gen_ai.input.messages",
+            "gen_ai.output.messages",
+            "gen_ai.agent.name",
+            "error.type"
+          ],
+          "product_view": "Tool span detail"
+        }
+      ],
+      "status": "proposed",
+      "constraints": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-012",
+      "title": "Trace embeddings and knowledge-base ingest",
+      "severity": "medium",
+      "priority": "recommended",
+      "effort": "small",
+      "area": "Embedding and RAG ingest telemetry",
+      "dependencies": [
+        "OTEL-001"
+      ],
+      "gap": "OllamaEmbeddings calls (query and startup ingest) and ingest_all have no spans or metrics.",
+      "impact": "Embedding latency and empty or stale collections are invisible.",
+      "product_outcome": "Operators should see embedding latency and whether each knowledge collection was ingested at startup.",
+      "required_fix": "Wrap query embedding and ingest in 'embeddings {model}' spans (gen_ai.operation.name=embeddings, gen_ai.request.model, gen_ai.provider.name=ollama); add an ingest span per collection with chunk count and outcome; record gen_ai.client.embeddings.duration.",
+      "instrument_mode": "fix all",
+      "verification_scenarios": [
+        "genai.embeddings.ingest"
+      ],
+      "evidence": [
+        "backend/app/rag/ingest.py:69-110",
+        "backend/app/rag/vector_store.py:13-29",
+        "backend/app/main.py:69-98"
+      ],
+      "acceptance_criteria": [
+        "Query embedding span nests under the retrieval span.",
+        "Each ingested collection emits one span with chunk count and outcome."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "embeddings nomic-embed-text",
+          "attributes": [
+            "gen_ai.operation.name",
+            "gen_ai.request.model",
+            "gen_ai.provider.name"
+          ],
+          "product_view": "Trace waterfall"
+        },
+        {
+          "type": "metric",
+          "name": "gen_ai.client.embeddings.duration",
+          "attributes": [
+            "gen_ai.request.model",
+            "error.type"
+          ],
+          "product_view": "Embedding latency chart"
+        }
+      ],
+      "status": "proposed",
+      "constraints": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-013",
+      "title": "Emit agent turn outcome and fan-out metrics",
+      "severity": "medium",
+      "priority": "recommended",
+      "effort": "small",
+      "area": "Agent turn outcome metrics",
+      "dependencies": [
+        "OTEL-001"
+      ],
+      "gap": "Turn outcome (completed, blocked_by_agent_control, error) exists only as a span attribute; no turn duration, LLM/tool call counts or guardrail decision metrics.",
+      "impact": "Guardrail-block spikes and runaway tool loops cannot be alerted on.",
+      "product_outcome": "Operators should chart turn latency, outcome mix and LLM/tool calls per turn by domain and provider.",
+      "required_fix": "Record gen_ai.client.invoke_agent.duration, gen_ai.invoke_agent.inference_calls and gen_ai.invoke_agent.tool_calls per turn, plus an app guardrail decision counter (stage, action) and a retrieval empty counter, with low-cardinality domain/provider/outcome attributes.",
+      "instrument_mode": "fix all",
+      "verification_scenarios": [
+        "genai.turn.outcome_metrics"
+      ],
+      "evidence": [
+        "backend/app/main.py:816-990",
+        "backend/app/telemetry/otel.py:330-345"
+      ],
+      "acceptance_criteria": [
+        "Completed, blocked and errored turns each record one datapoint with the right outcome.",
+        "No conversation or session ID is a metric dimension."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "metric",
+          "name": "gen_ai.client.invoke_agent.duration",
+          "attributes": [
+            "gen_ai.agent.name",
+            "gen_ai.provider.name",
+            "domain.name",
+            "agent.result"
+          ],
+          "product_view": "Agent turn latency chart"
+        },
+        {
+          "type": "metric",
+          "name": "gen_ai.invoke_agent.tool_calls",
+          "attributes": [
+            "gen_ai.agent.name",
+            "domain.name"
+          ],
+          "product_view": "Tool fan-out chart"
+        }
+      ],
+      "status": "proposed",
+      "constraints": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-014",
+      "title": "Instrument HTTP, Postgres and SQLite clients",
+      "severity": "medium",
+      "priority": "recommended",
+      "effort": "small",
+      "area": "Dependency client spans",
+      "gap": "httpx (OpenAI/OpenRouter/Ollama clients), SQLAlchemy/psycopg (PGVector) and sqlite3 (bank tool) have no client instrumentation.",
+      "impact": "Network or database latency cannot be separated from model latency.",
+      "product_outcome": "Traces should show provider HTTP calls and database queries beneath the model, retrieval and tool spans.",
+      "required_fix": "Add and enable opentelemetry-instrumentation-httpx, opentelemetry-instrumentation-sqlalchemy (or -psycopg) and opentelemetry-instrumentation-sqlite3 in setup_telemetry().",
+      "instrument_mode": "fix all",
+      "verification_scenarios": [
+        "dependency.client.spans"
+      ],
+      "evidence": [
+        "backend/requirements.txt",
+        "backend/app/providers.py:30-35",
+        "backend/app/rag/vector_store.py:22-29",
+        "backend/app/agent/bank_db.py:109-134"
+      ],
+      "acceptance_criteria": [
+        "HTTP and DB client spans nest under the owning GenAI span.",
+        "No duplicate chat spans are introduced."
+      ],
+      "constraints": [
+        "Do not capture SQL parameters or request bodies."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "span",
+          "name": "POST (httpx)",
+          "attributes": [
+            "server.address",
+            "http.response.status_code"
+          ],
+          "product_view": "Trace waterfall"
+        },
+        {
+          "type": "span",
+          "name": "SELECT vectordb",
+          "attributes": [
+            "db.system.name"
+          ],
+          "product_view": "Database query view"
+        }
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "OTEL-015",
+      "title": "Move to the supported log bridge and honour per-signal endpoints",
+      "severity": "medium",
+      "priority": "recommended",
+      "effort": "small",
+      "area": "Log bridge and signal endpoints",
+      "gap": "Logs use the SDK LoggingHandler, deprecated in installed opentelemetry-sdk 1.42.1; exporters pass endpoint= which ignores OTEL_EXPORTER_OTLP_TRACES/LOGS_ENDPOINT and protocol env; OTEL_LOGS_EXPORTER=none is not honoured.",
+      "impact": "An SDK upgrade can break log export, and operators cannot redirect or disable a single signal.",
+      "product_outcome": "App logs should keep flowing with trace correlation and operators should control each signal's endpoint.",
+      "required_fix": "Replace LoggingHandler with the opentelemetry-instrumentation-logging handler, keep the opentelemetry.* filter and stdout sink, honour OTEL_LOGS_EXPORTER=none, and only pass endpoint= when the signal-specific env var is unset.",
+      "instrument_mode": "fix all",
+      "verification_scenarios": [
+        "logs.otlp.bridge",
+        "runtime.otlp.nondefault_port"
+      ],
+      "evidence": [
+        "backend/app/telemetry/otel.py:370-390",
+        ".venv/lib/python3.14/site-packages/opentelemetry/sdk/_logs/_internal/__init__.py:551-555"
+      ],
+      "acceptance_criteria": [
+        "Exactly one OTLP record per log call with trace/span IDs inside a span.",
+        "OTEL_LOGS_EXPORTER=none yields zero OTLP records.",
+        "Signal-specific endpoint env vars are honoured."
+      ],
+      "constraints": [
+        "Do not add a cloud log endpoint or token to the app."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "log",
+          "name": "application log record",
+          "attributes": [
+            "trace_id",
+            "span_id",
+            "severity_text",
+            "service.name"
+          ],
+          "product_view": "Log observer"
+        }
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    },
+    {
+      "id": "AO-001",
+      "title": "Bind each domain to one Galileo log stream in every mode",
+      "severity": "high",
+      "priority": "required",
+      "effort": "small",
+      "area": "Galileo log stream binding",
+      "finding_group": "splunk-agent-observability",
+      "ao_target_scope": "resource-routing",
+      "gap": "Bank turns land in log stream 'bank' on the OTel path but in AGENT_CONTROL_LOG_STREAM/GALILEO_LOG_STREAM on the native path; with the otel sink, control spans go to that stream while the rest of the trace goes to 'bank'; k8s sends every domain to GALILEO_LOG_STREAM; collector stream names are hard-coded.",
+      "impact": "The same agent's traces and Agent Control spans split across Galileo log streams depending on mode and deployment.",
+      "product_outcome": "Each domain's turns and control spans should appear together in one configured Galileo log stream in compose and k8s.",
+      "required_fix": "Define per-domain log stream names once in env (e.g. GALILEO_LOG_STREAM_<DOMAIN>), consume them in the compose and k8s collector exporters and in GalileoLogger/Agent Control init for native domains so the otel-sink logstreamid matches the collector route; resolve each stream through galileo.log_streams before use and fail open without suppressing OTel export.",
+      "instrument_mode": "default",
+      "verification_scenarios": [
+        "ao.galileo.stream_binding"
+      ],
+      "evidence": [
+        "observability/collector/otel-collector.galileo.yaml:23-65",
+        "backend/app/agent/agent_control.py:145-200",
+        "deploy/k8s/otel-collector.yaml:28-33",
+        "backend/app/config.py:130-153"
+      ],
+      "acceptance_criteria": [
+        "A bank turn in OTel, native and otel-sink modes lands in the same configured log stream, including control spans.",
+        "Compose and k8s collectors read stream names from env.",
+        "Existing configured stream names are reused without creates."
+      ],
+      "constraints": [
+        "Keep Galileo as the destination; do not add Splunk AO SDK or a Studio route.",
+        "Do not log or commit Galileo credentials."
+      ],
+      "expected_telemetry": [
+        {
+          "type": "configuration",
+          "name": "agent-observability.agent-stream",
+          "attributes": [
+            "logstream",
+            "logstreamid"
+          ],
+          "product_view": "Galileo log stream"
+        }
+      ],
+      "status": "proposed",
+      "dependencies": [],
+      "follow_up_actions": [
+        "Select this finding in otel.html, copy the generated prompt, and run $otel-instrument."
+      ]
+    }
+  ],
+  "verification": {
+    "environments": [
+      {
+        "id": "py.backend.pytest",
+        "surface": "FastAPI backend in-process",
+        "config_evidence": "backend/requirements-dev.txt, backend/tests/test_telemetry.py",
+        "runner": "cd backend && python -m pytest tests",
+        "scope": "backend/app",
+        "prerequisites": "Python 3.12 per backend/Dockerfile; InMemorySpanExporter / InMemoryMetricReader / InMemoryLogExporter; fake chat model and fake vector store as in existing tests; no Ollama, Postgres or Galileo credentials."
+      },
+      {
+        "id": "compose.local",
+        "surface": "docker compose stack (backend + postgres + otel-collector)",
+        "config_evidence": "docker-compose.yaml",
+        "runner": "docker compose up --build; drive /chat and /attachments with curl",
+        "scope": "full runtime",
+        "prerequisites": "Host Ollama with nomic-embed-text; .env; collector debug/file exporter added to the active pipelines for receipt evidence; a non-default OTLP host port mapping for the endpoint test."
+      },
+      {
+        "id": "collector.validate",
+        "surface": "OpenTelemetry Collector configs",
+        "config_evidence": "observability/collector/otel-collector.galileo.yaml, observability/collector/otel-collector.apm-dbmon.yaml, deploy/k8s/otel-collector.yaml",
+        "runner": "docker run otel/opentelemetry-collector-contrib validate --config <file>",
+        "scope": "observability/collector, deploy/k8s",
+        "prerequisites": "Collector-contrib image; placeholder env values for secrets."
+      }
+    ],
+    "scenarios": [
+      {
+        "id": "runtime.metrics.export",
+        "trigger": "Start the app, run one chat turn with usage",
+        "entrypoint": "backend/app/telemetry/otel.py:347",
+        "expected_signals": "gen_ai.client.token.usage, gen_ai.client.operation.duration, gen_ai.client.inference.duration datapoints",
+        "proof_level": "either",
+        "acceptance_criteria": "InMemoryMetricReader collects the histograms with gen_ai.operation.name/provider/model and service.name; shutdown_telemetry flushes and shuts down the MeterProvider.",
+        "environments": [
+          "py.backend.pytest",
+          "compose.local"
+        ]
+      },
+      {
+        "id": "runtime.otlp.nondefault_port",
+        "trigger": "Set OTEL_EXPORTER_OTLP_ENDPOINT to a non-default local port",
+        "entrypoint": "backend/app/telemetry/otel.py:370-383",
+        "expected_signals": "OTLP POSTs to /v1/traces, /v1/metrics, /v1/logs on that port",
+        "proof_level": "full runtime",
+        "acceptance_criteria": "Fake receiver on the non-default port receives all three signals; signal-specific endpoint env overrides are honoured; no Studio discovery call at startup.",
+        "environments": [
+          "compose.local"
+        ]
+      },
+      {
+        "id": "collector.pipelines.validate",
+        "trigger": "Validate compose and k8s collector configs",
+        "entrypoint": "observability/collector/otel-collector.apm-dbmon.yaml",
+        "expected_signals": "metrics/app and logs pipelines receiving otlp",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Collector validate passes; app metrics reach the Splunk metrics exporter and k8s logs reach a logs exporter.",
+        "environments": [
+          "collector.validate"
+        ]
+      },
+      {
+        "id": "http.routes.success",
+        "trigger": "GET /healthz, /providers, /domains, /attachments/limits, DELETE /attachments/{attachment_id}",
+        "entrypoint": "backend/app/main.py:356-475",
+        "expected_signals": "SERVER spans '<METHOD> <route>' + http.server.request.duration",
+        "proof_level": "full runtime",
+        "acceptance_criteria": "One SERVER span per request with http.route template (no raw IDs), status code; /chat produces exactly one trace (no detached empty POST /chat trace).",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "http.chat.failure",
+        "trigger": "POST /chat with unknown provider, unknown domain, and expired attachment id",
+        "entrypoint": "backend/app/main.py:741-765",
+        "expected_signals": "POST /chat SERVER span with ERROR status and error.type",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Each rejected turn emits one span with error.type in {unknown_provider, unknown_domain, attachment_rejected}; agent exceptions set ERROR on both server and turn spans.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "runtime.resource.identity",
+        "trigger": "Start with OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=stage,service.version=1.2.3",
+        "entrypoint": "backend/app/telemetry/otel.py:359",
+        "expected_signals": "Resource on spans/metrics/logs",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Operator values win; deployment.environment alias preserved; service.version present; identical resource on all three signals.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.agent.single_node",
+        "trigger": "One chat turn with a calculator tool call",
+        "entrypoint": "backend/app/main.py:816-907",
+        "expected_signals": "One invoke_agent span; graph span non-agent",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Exactly one span with gen_ai.operation.name=invoke_agent per turn (Agent Chat); LLM count 2 and tool count 1; graph span parented under it.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.chat.model_call",
+        "trigger": "Streamed chat turn on the local provider plus a steer revision call",
+        "entrypoint": "backend/app/agent/graph.py:229",
+        "expected_signals": "chat spans with provider/model/messages/usage",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Each chat span has gen_ai.operation.name=chat, gen_ai.provider.name (ollama/openai/openrouter) without the private monkeypatch, gen_ai.request.model, gen_ai.response.model, non-empty redacted gen_ai.output.messages for streamed output, gen_ai.input.messages, gen_ai.system_instructions, gen_ai.tool.definitions, finish reasons and usage; parented under the turn.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.retrieval.success",
+        "trigger": "Knowledge question in the bank domain",
+        "entrypoint": "backend/app/agent/tools.py:166-246",
+        "expected_signals": "retrieval span with semconv + OpenInference attributes",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Span 'retrieval <collection>' has gen_ai.operation.name=retrieval, gen_ai.data_source.id=<collection>, redacted bounded gen_ai.retrieval.query.text and gen_ai.retrieval.documents, existing retrieval.documents.* retained; prompt-augmentation not counted as execute_tool.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.retrieval.failure",
+        "trigger": "Vector store raises",
+        "entrypoint": "backend/app/agent/tools.py:206-212",
+        "expected_signals": "retrieval span ERROR",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "ERROR status, error.type set, no documents attribute invented.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.content.redaction",
+        "trigger": "Turn whose prompt, document and SQL result contain a sentinel email and API key and an oversize document",
+        "entrypoint": "backend/app/telemetry/otel.py:239-271",
+        "expected_signals": "Exported spans",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Sentinels absent from native records and OTLP payload; content attributes <=8192 UTF-8 bytes, <=16 messages, <=64 parts, valid JSON, truncation marker attribute set; base64 scrubbing preserved.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.tool.calculator",
+        "trigger": "Turn calling calculator",
+        "entrypoint": "backend/app/agent/tools.py:63-69",
+        "expected_signals": "execute_tool calculator span",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Span carries gen_ai.tool.call.arguments, gen_ai.tool.call.result, gen_ai.input.messages, gen_ai.output.messages, gen_ai.agent.name, gen_ai.conversation.id; parented under the agent.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.tool.query_customer_db",
+        "trigger": "Bank turn calling query_customer_db (allowed, steered, denied, SQL error)",
+        "entrypoint": "backend/app/agent/tools.py:101-125",
+        "expected_signals": "execute_tool query_customer_db span",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Same fields as calculator; denied/steered/SQL error set low-cardinality tool outcome / error.type without inventing a result.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.embeddings.ingest",
+        "trigger": "Startup ingest and a query embedding",
+        "entrypoint": "backend/app/rag/ingest.py:105",
+        "expected_signals": "embeddings span, ingest span, gen_ai.client.embeddings.duration",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "embeddings nomic-embed-text span nests under retrieval; ingest span records collection, chunk count and outcome; failure records error.type.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "genai.turn.outcome_metrics",
+        "trigger": "Completed, guardrail-blocked and errored turns",
+        "entrypoint": "backend/app/main.py:816-990",
+        "expected_signals": "Turn duration, inference_calls, tool_calls, guardrail decision counter",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "One datapoint per turn with outcome in {completed, blocked_by_agent_control, error}; no conversation/session IDs as dimensions.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "dependency.client.spans",
+        "trigger": "Chat turn on compose stack",
+        "entrypoint": "backend/app/providers.py",
+        "expected_signals": "httpx CLIENT spans, Postgres and SQLite client spans",
+        "proof_level": "full runtime",
+        "acceptance_criteria": "Provider HTTP and DB spans nest under the owning chat/retrieval/tool span; no duplicate chat spans.",
+        "environments": [
+          "compose.local"
+        ]
+      },
+      {
+        "id": "logs.otlp.bridge",
+        "trigger": "Emit app log inside and outside a span; then OTEL_LOGS_EXPORTER=none",
+        "entrypoint": "backend/app/telemetry/otel.py:378-390",
+        "expected_signals": "OTLP LogRecords",
+        "proof_level": "focused call-site",
+        "acceptance_criteria": "Exactly one OTLP record per log call with severity, service resource and trace/span IDs inside a span; stdout sink preserved; none produces zero OTLP records; no deprecation warning.",
+        "environments": [
+          "py.backend.pytest"
+        ]
+      },
+      {
+        "id": "ao.galileo.stream_binding",
+        "trigger": "Bank turn in OTel mode, native Agent Control mode and otel-sink mode",
+        "entrypoint": "backend/app/agent/agent_control.py:145-200",
+        "expected_signals": "Galileo export headers / logger log stream",
+        "proof_level": "either",
+        "acceptance_criteria": "Fake Galileo OTLP endpoint and fake Galileo API see one configured stream for the bank domain in all three modes, including control spans; compose and k8s collectors read stream names from env; fresh cloud receipt is a separate optional proof.",
+        "environments": [
+          "py.backend.pytest",
+          "collector.validate"
+        ]
+      }
+    ]
+  },
+  "anti_patterns": [
+    "Private-symbol monkeypatch of OpenLLMetry callback_handler.detect_vendor_from_class (backend/app/telemetry/otel.py:417-426).",
+    "Deprecated SDK LoggingHandler in opentelemetry-sdk 1.42.1 (backend/app/telemetry/otel.py:387).",
+    "Declared but unused opentelemetry-instrumentation-fastapi (backend/requirements.txt:30).",
+    "Hard-coded http.response.status_code=200 at span start (backend/app/telemetry/otel.py:320).",
+    "Third-party OpenLLMetry instrumentor in use; an official OpenTelemetry LangChain instrumentation is not wired; preserved as the existing producer.",
+    "Non-registry gen_ai.usage.total_tokens emitted by OpenLLMetry; keep as vendor alias."
+  ],
+  "recommendation": [
+    "Answer OTEL-006 in otel.html, select the executable findings you want, copy the generated prompt and run $otel-instrument."
+  ]
+}
